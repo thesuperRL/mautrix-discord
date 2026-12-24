@@ -17,9 +17,13 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/bwmarrin/discordgo"
+	"go.mau.fi/util/configupgrade"
+	"gopkg.in/yaml.v3"
 	"maunium.net/go/maulogger/v2"
 	"maunium.net/go/mautrix/id"
 
@@ -100,5 +104,62 @@ func TestGetLoggedInUserForPortal_NoneLoggedIn(t *testing.T) {
 
 	if got := br.getLoggedInUserForPortal(); got != nil {
 		t.Fatalf("expected nil when nobody is logged in, got %v", got)
+	}
+}
+
+// The upgrader rebuilds the config from example-config.yaml and keeps only keys
+// it copies explicitly, so an uncopied default_relays silently loads as empty.
+func TestConfigUpgradeKeepsDefaultRelays(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	err := os.WriteFile(path, []byte("bridge:\n    relay:\n        default_relays: [\"@reconciler:example.com\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _, err := configupgrade.Do(path, false, &configupgrade.StructUpgrader{
+		SimpleUpgrader: configupgrade.SimpleUpgrader(config.DoUpgrade),
+		Blocks:         config.SpacedBlocks,
+		Base:           ExampleConfig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Bridge struct {
+			Relay struct {
+				DefaultRelays []string `yaml:"default_relays"`
+			} `yaml:"relay"`
+		} `yaml:"bridge"`
+	}
+	if err = yaml.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if relays := got.Bridge.Relay.DefaultRelays; len(relays) != 1 || relays[0] != "@reconciler:example.com" {
+		t.Fatalf("default_relays lost in config upgrade: %v", relays)
+	}
+}
+
+func TestThreadCreationSession_OnlyUsesConfiguredBot(t *testing.T) {
+	const relayMXID = "@reconciler:example.com"
+	readySession := func(token string, isBot bool) *discordgo.Session {
+		state := discordgo.NewState()
+		state.User = &discordgo.User{ID: "1", Bot: isBot}
+		return &discordgo.Session{Token: token, IsUser: !isBot, DataReady: true, State: state}
+	}
+	relay := newTestUser(relayMXID, "1", true)
+	person := newTestUser("@person:example.com", "2", true)
+	person.Session = readySession("person", false)
+	br := newTestBridge([]string{relayMXID}, relay, person)
+
+	relay.Session = readySession("Bot token", true)
+	if got := br.threadCreationSession(); got != relay.Session {
+		t.Fatalf("expected the configured bot session, got %v", got)
+	}
+	relay.Session = readySession("user-token", false)
+	if got := br.threadCreationSession(); got != nil {
+		t.Fatal("a personal account configured as relay must not create threads")
+	}
+	relay.Session = nil
+	if got := br.threadCreationSession(); got != nil {
+		t.Fatal("must not fall back to another logged-in user")
 	}
 }
